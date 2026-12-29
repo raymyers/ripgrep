@@ -9,7 +9,11 @@ use {
     },
 };
 
-use crate::{config::Config, error::Error, literal::InnerLiterals};
+use crate::{
+    config::Config,
+    error::Error,
+    literal::{AdaptiveFilter, InnerLiterals},
+};
 
 /// A builder for constructing a `Matcher` using regular expressions.
 ///
@@ -77,11 +81,22 @@ impl RegexMatcherBuilder {
         // simple, but the idea applies.)
         let fast_line_regex = InnerLiterals::new(&chir, &regex).one_regex()?;
 
+        let adaptive_filter = match fast_line_regex {
+            Some(_) => None,
+            None => AdaptiveFilter::new(&chir, &regex)?,
+        };
+
         // We override the line terminator in case the configured HIR doesn't
         // support it.
         let mut config = self.config.clone();
         config.line_terminator = chir.line_terminator();
-        Ok(RegexMatcher { config, regex, fast_line_regex, non_matching_bytes })
+        Ok(RegexMatcher {
+            config,
+            regex,
+            fast_line_regex,
+            adaptive_filter,
+            non_matching_bytes,
+        })
     }
 
     /// Build a new matcher from a plain alternation of literals.
@@ -375,6 +390,9 @@ pub struct RegexMatcher {
     /// than `regex`. Typically, this is a single literal or an alternation
     /// of literals.
     fast_line_regex: Option<Regex>,
+    /// Line filters chosen by sampling, for when there is no fast line regex
+    /// but the regex's own accelerator may be a weak one.
+    adaptive_filter: Option<AdaptiveFilter>,
     /// A set of bytes that will never appear in a match.
     non_matching_bytes: ByteSet,
 }
@@ -500,7 +518,18 @@ impl Matcher for RegexMatcher {
                     .map(|hm| LineMatchKind::Candidate(hm.offset()))
             }
             None => {
-                self.shortest_match(haystack)?.map(LineMatchKind::Confirmed)
+                let filter = self.adaptive_filter.as_ref().and_then(|f| {
+                    let term = self.config.line_terminator?;
+                    f.pick(haystack, term.as_byte())
+                });
+                match filter {
+                    Some(regex) => regex
+                        .search_half(&Input::new(haystack))
+                        .map(|hm| LineMatchKind::Candidate(hm.offset())),
+                    None => self
+                        .shortest_match(haystack)?
+                        .map(LineMatchKind::Confirmed),
+                }
             }
         })
     }
@@ -688,5 +717,71 @@ mod tests {
             .unwrap();
         let m = matcher.find_candidate_line(b"afoo ").unwrap().unwrap();
         assert!(is_candidate(m));
+    }
+
+    /// Return the start of every matching line, found the same way the
+    /// searcher finds them: ask for a candidate and then confirm it.
+    fn matching_lines(matcher: &RegexMatcher, hay: &[u8]) -> Vec<usize> {
+        let mut found = vec![];
+        let mut at = 0;
+        while at < hay.len() {
+            let Some(kind) = matcher.find_candidate_line(&hay[at..]).unwrap()
+            else {
+                break;
+            };
+            let (offset, confirmed) = match kind {
+                LineMatchKind::Confirmed(i) => (at + i, true),
+                LineMatchKind::Candidate(i) => (at + i, false),
+            };
+            let start = hay[..offset]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            let end = hay[offset..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(hay.len(), |i| offset + i);
+            if confirmed || matcher.is_match(&hay[start..end]).unwrap() {
+                found.push(start);
+            }
+            at = end + 1;
+        }
+        found
+    }
+
+    /// Check that line search over `hay` agrees with testing each line.
+    fn assert_lines(matcher: &RegexMatcher, hay: &[u8]) {
+        let mut expected = vec![];
+        let mut start = 0;
+        for line in hay.split_inclusive(|&b| b == b'\n') {
+            let body = line.strip_suffix(b"\n").unwrap_or(line);
+            if matcher.is_match(body).unwrap() {
+                expected.push(start);
+            }
+            start += line.len();
+        }
+        assert_eq!(expected, matching_lines(matcher, hay));
+    }
+
+    fn line_matcher(pattern: &str) -> RegexMatcher {
+        RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .build(pattern)
+            .unwrap()
+    }
+
+    #[test]
+    fn adaptive_filter_does_not_change_matches() {
+        let matcher = line_matcher(r"svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}");
+        assert!(matcher.adaptive_filter.is_some());
+        let mut hay = vec![];
+        for i in 0..4000 {
+            let line = format!("svc-{:02} ms={:03}\n", i % 32, i * 7 % 1000);
+            hay.extend_from_slice(line.as_bytes());
+        }
+        // The filter's literal without the rest of the pattern.
+        hay.extend_from_slice(b"ms=999 and no service\n");
+        hay.extend_from_slice(b"svc-03 ms=901 no final newline");
+        assert_lines(&matcher, &hay);
     }
 }

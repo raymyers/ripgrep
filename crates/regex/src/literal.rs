@@ -1,5 +1,7 @@
+use std::sync::OnceLock;
+
 use {
-    regex_automata::meta::Regex,
+    regex_automata::{Input, meta::Regex},
     regex_syntax::hir::{
         self, Hir,
         literal::{Literal, Seq},
@@ -638,6 +640,108 @@ fn is_poisonous(lit: &Literal) -> bool {
     lit.is_empty() || (lit.len() == 1 && rank(lit.as_bytes()[0]) >= 250)
 }
 
+/// Alternative line filters for a regex the engine already accelerates.
+///
+/// The engine's accelerator is usually built from the prefix, which may occur
+/// on nearly every line, and no static ranking can know that. So this offers a
+/// few small literal sets from later positions in the pattern, and the caller
+/// picks one by sampling the haystack. Every match contains a member of every
+/// set, so any of them is a sound line filter.
+#[derive(Clone, Debug)]
+pub(crate) struct AdaptiveFilter {
+    filters: Vec<Regex>,
+    choice: OnceLock<Option<usize>>,
+}
+
+impl AdaptiveFilter {
+    const SAMPLE: usize = 64 * 1024;
+    const MIN_SAMPLE: usize = 16 * 1024;
+
+    pub(crate) fn new(
+        chir: &ConfiguredHIR,
+        re: &Regex,
+    ) -> Result<Option<AdaptiveFilter>, Error> {
+        if chir.config().line_terminator.is_none() || !re.is_accelerated() {
+            return Ok(None);
+        }
+        let mut hir = chir.hir();
+        while let hir::HirKind::Capture(ref cap) = *hir.kind() {
+            hir = &cap.sub;
+        }
+        let hir::HirKind::Concat(ref parts) = *hir.kind() else {
+            return Ok(None);
+        };
+
+        let mut extractor = hir::literal::Extractor::new();
+        extractor.limit_total(8);
+        let mut seen: Vec<Vec<Literal>> = vec![];
+        let mut filters = vec![];
+        for start in 1..parts.len() {
+            let suffix = Hir::concat(parts[start..].to_vec());
+            let seq = extractor.extract(&suffix);
+            let Some(lits) = seq.literals() else { continue };
+            if lits.is_empty()
+                || lits.len() > 8
+                || lits.iter().any(|l| l.len() < 3)
+                || seen.iter().any(|s| s == lits)
+            {
+                continue;
+            }
+            seen.push(lits.to_vec());
+            let alts =
+                lits.iter().map(|l| Hir::literal(l.as_bytes())).collect();
+            let re = Regex::builder()
+                .configure(Regex::config().utf8_empty(false))
+                .build_from_hir(&Hir::alternation(alts))
+                .map_err(Error::regex)?;
+            filters.push(re);
+            if filters.len() == 8 {
+                break;
+            }
+        }
+        if filters.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(AdaptiveFilter { filters, choice: OnceLock::new() }))
+    }
+
+    /// The filter to use, if one rejects enough lines to be worth running.
+    /// The decision is made once, on the first large enough haystack.
+    pub(crate) fn pick(&self, haystack: &[u8], term: u8) -> Option<&Regex> {
+        if self.choice.get().is_none() && haystack.len() < Self::MIN_SAMPLE {
+            return None;
+        }
+        let choice = *self.choice.get_or_init(|| {
+            let sample = &haystack[..haystack.len().min(Self::SAMPLE)];
+            let end = sample.iter().rposition(|&b| b == term)?;
+            let sample = &sample[..=end];
+            let lines = sample.iter().filter(|&&b| b == term).count();
+            let hit_lines = |re: &Regex| {
+                let (mut at, mut hits) = (0, 0);
+                while let Some(m) = re.search_half(&Input::new(&sample[at..]))
+                {
+                    hits += 1;
+                    let from = at + m.offset();
+                    match sample[from..].iter().position(|&b| b == term) {
+                        Some(i) => at = from + i + 1,
+                        None => break,
+                    }
+                }
+                hits
+            };
+            let (best, hits) = self
+                .filters
+                .iter()
+                .map(hit_lines)
+                .enumerate()
+                .min_by_key(|&(_, hits)| hits)?;
+            log::debug!("adaptive filter {best}: {hits} of {lines} lines");
+            (hits * 4 < lines).then_some(best)
+        });
+        choice.map(|i| &self.filters[i])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,5 +1116,73 @@ mod tests {
     fn case_insensitive_alternation() {
         let s = e(r"(?i:e.x|ex)");
         assert_eq!(s, seq([I("X"), I("x")]));
+    }
+
+    /// Build the adaptive filter for a line oriented pattern.
+    fn adaptive(pattern: &str) -> Option<AdaptiveFilter> {
+        let mut config = crate::config::Config::default();
+        config.line_terminator =
+            Some(grep_matcher::LineTerminator::byte(b'\n'));
+        let chir = config.build_many(&[pattern]).unwrap();
+        let regex = chir.to_regex().unwrap();
+        AdaptiveFilter::new(&chir, &regex).unwrap()
+    }
+
+    /// Enough lines to make up a sample, cycling through `lines`.
+    fn sample(lines: &[&str]) -> Vec<u8> {
+        let mut out = vec![];
+        for line in lines.iter().cycle() {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+            if out.len() >= AdaptiveFilter::MIN_SAMPLE {
+                break;
+            }
+        }
+        out
+    }
+
+    const LOG: &str = r"svc-[0-9]+.*ms=[89][0-9]{2}";
+
+    #[test]
+    fn adaptive_picks_sparse_later_literal() {
+        let filter = adaptive(LOG).unwrap();
+        let mut lines = vec!["svc-1 ms=100"; 9];
+        lines.push("svc-1 ms=850");
+        let hay = sample(&lines);
+        let re = filter.pick(&hay, b'\n').unwrap();
+        assert!(re.is_match("ms=8"));
+        assert!(re.is_match("ms=9"));
+        assert!(!re.is_match("svc-1 ms=100"));
+    }
+
+    #[test]
+    fn adaptive_declines_dense_literals() {
+        let filter = adaptive(LOG).unwrap();
+        let hay = sample(&["svc-1 ms=850", "svc-1 ms=100"]);
+        assert!(filter.pick(&hay, b'\n').is_none());
+        // The decision sticks, even if later data would favor the filter.
+        let hay = sample(&["svc-1 ms=100"]);
+        assert!(filter.pick(&hay, b'\n').is_none());
+    }
+
+    #[test]
+    fn adaptive_waits_for_a_large_enough_sample() {
+        let filter = adaptive(LOG).unwrap();
+        assert!(filter.pick(b"svc-1 ms=100\n", b'\n').is_none());
+        let hay = sample(&["svc-1 ms=100"]);
+        assert!(filter.pick(&hay, b'\n').is_some());
+    }
+
+    #[test]
+    fn adaptive_ignores_data_without_a_line_terminator() {
+        let filter = adaptive(LOG).unwrap();
+        let hay = vec![b'x'; AdaptiveFilter::MIN_SAMPLE];
+        assert!(filter.pick(&hay, b'\n').is_none());
+    }
+
+    #[test]
+    fn adaptive_requires_a_later_literal() {
+        assert!(adaptive(r"svc-[0-9]+").is_none());
+        assert!(adaptive(r"svc-[0-9]+.*x[0-9]").is_none());
     }
 }
