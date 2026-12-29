@@ -647,9 +647,16 @@ fn is_poisonous(lit: &Literal) -> bool {
 /// few small literal sets from later positions in the pattern, and the caller
 /// picks one by sampling the haystack. Every match contains a member of every
 /// set, so any of them is a sound line filter.
+///
+/// A filter is only worth using if it is also sparser than the prefix, since
+/// otherwise the engine alone does better. So the prefix literals are counted
+/// in the same sample.
 #[derive(Clone, Debug)]
 pub(crate) struct AdaptiveFilter {
     filters: Vec<Regex>,
+    /// The literals every match starts with, when they are known. This
+    /// approximates what the engine's own accelerator looks for.
+    prefix: Option<Regex>,
     choice: OnceLock<Option<usize>>,
 }
 
@@ -672,6 +679,14 @@ impl AdaptiveFilter {
             return Ok(None);
         };
 
+        let literals = |lits: &[Literal]| {
+            let alts =
+                lits.iter().map(|l| Hir::literal(l.as_bytes())).collect();
+            Regex::builder()
+                .configure(Regex::config().utf8_empty(false))
+                .build_from_hir(&Hir::alternation(alts))
+                .map_err(Error::regex)
+        };
         let mut extractor = hir::literal::Extractor::new();
         extractor.limit_total(8);
         let mut seen: Vec<Vec<Literal>> = vec![];
@@ -688,13 +703,7 @@ impl AdaptiveFilter {
                 continue;
             }
             seen.push(lits.to_vec());
-            let alts =
-                lits.iter().map(|l| Hir::literal(l.as_bytes())).collect();
-            let re = Regex::builder()
-                .configure(Regex::config().utf8_empty(false))
-                .build_from_hir(&Hir::alternation(alts))
-                .map_err(Error::regex)?;
-            filters.push(re);
+            filters.push(literals(lits)?);
             if filters.len() == 8 {
                 break;
             }
@@ -702,10 +711,24 @@ impl AdaptiveFilter {
         if filters.is_empty() {
             return Ok(None);
         }
-        Ok(Some(AdaptiveFilter { filters, choice: OnceLock::new() }))
+        let prefix =
+            match hir::literal::Extractor::new().extract(hir).literals() {
+                Some(lits)
+                    if !lits.is_empty()
+                        && lits.iter().all(|l| !l.is_empty()) =>
+                {
+                    Some(literals(lits)?)
+                }
+                _ => None,
+            };
+        Ok(Some(AdaptiveFilter { filters, prefix, choice: OnceLock::new() }))
     }
 
-    /// The filter to use, if one rejects enough lines to be worth running.
+    /// The filter to use, if one rejects enough lines to be worth running:
+    /// it must pass fewer than a quarter of the lines, and fewer than half as
+    /// many as the prefix is on. When the prefix has no literals to count, it
+    /// is taken to be on every line.
+    ///
     /// The decision is made once, on the first large enough haystack.
     pub(crate) fn pick(&self, haystack: &[u8], term: u8) -> Option<&Regex> {
         if self.choice.get().is_none() && haystack.len() < Self::MIN_SAMPLE {
@@ -735,8 +758,12 @@ impl AdaptiveFilter {
                 .map(hit_lines)
                 .enumerate()
                 .min_by_key(|&(_, hits)| hits)?;
-            log::debug!("adaptive filter {best}: {hits} of {lines} lines");
-            (hits * 4 < lines).then_some(best)
+            let prefix = self.prefix.as_ref().map_or(lines, hit_lines);
+            log::debug!(
+                "adaptive filter {best}: {hits} of {lines} lines, \
+                 prefix on {prefix}",
+            );
+            (hits * 4 < lines && hits * 2 < prefix).then_some(best)
         });
         choice.map(|i| &self.filters[i])
     }
@@ -1297,6 +1324,24 @@ mod tests {
         // The decision sticks, even if later data would favor the filter.
         let hay = sample(&["svc-1 ms=100"]);
         assert!(filter.pick(&hay, b'\n').is_none());
+    }
+
+    #[test]
+    fn adaptive_declines_when_the_prefix_is_sparser() {
+        let filter = adaptive(r"deprecated.*the").unwrap();
+        // `the` is on a tenth of the lines, but `deprecated` is on none.
+        let mut lines = vec!["let x = 1;"; 9];
+        lines.push("// the value");
+        let hay = sample(&lines);
+        assert!(filter.pick(&hay, b'\n').is_none());
+
+        // With the prefix on most lines, the same later literal is used.
+        let filter = adaptive(r"deprecated.*the").unwrap();
+        let mut lines = vec!["deprecated x"; 9];
+        lines.push("deprecated, the value");
+        let hay = sample(&lines);
+        let re = filter.pick(&hay, b'\n').unwrap();
+        assert!(re.is_match("the"));
     }
 
     #[test]

@@ -86,8 +86,11 @@ impl RegexMatcherBuilder {
             None => AdaptiveFilter::new(&chir, &regex)?,
         };
 
+        // An accelerated regex already skips quickly to what it is looking
+        // for, and more precisely than a filter on lead bytes can.
         let high_byte_filter = match fast_line_regex {
             Some(_) => None,
+            None if regex.is_accelerated() => None,
             None => HighByteFilter::new(&chir),
         };
 
@@ -804,6 +807,16 @@ mod tests {
     }
 
     #[test]
+    fn high_byte_filter_not_used_for_accelerated_regex() {
+        // The engine searches for these literals itself, which is both
+        // faster and more selective than looking for a lead byte.
+        for pattern in [r"é", r"—", r"ï.*é$", r"日本語"] {
+            let matcher = line_matcher(pattern);
+            assert!(matcher.high_byte_filter.is_none(), "{pattern}");
+        }
+    }
+
+    #[test]
     fn high_byte_filter_does_not_change_matches() {
         let lines = [
             "plain ascii",
@@ -814,13 +827,9 @@ mod tests {
             "naïve résumé",
             "ascii then π at the end π",
         ];
-        for pattern in [
-            r"\p{Greek}",
-            r"(?i)\p{Greek}+",
-            r"é|\p{Greek}",
-            r"^\p{Greek}",
-            r"ï.*é$",
-        ] {
+        for pattern in
+            [r"\p{Greek}", r"(?i)\p{Greek}+", r"é|\p{Greek}", r"^\p{Greek}"]
+        {
             let matcher = line_matcher(pattern);
             assert!(matcher.high_byte_filter.is_some(), "{pattern}");
             // Mostly ASCII, where the filter is used, and mostly not.
