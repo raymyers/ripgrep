@@ -43,8 +43,11 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         sink: S,
         binary: bool,
     ) -> Core<'s, M, S> {
-        let line_number =
-            if searcher.config.line_number { Some(1) } else { None };
+        let line_number = if searcher.config.line_number {
+            Some(1 + searcher.config.start_lines)
+        } else {
+            None
+        };
         let core = Core {
             config: &searcher.config,
             matcher,
@@ -52,7 +55,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             sink,
             binary,
             pos: 0,
-            absolute_byte_offset: 0,
+            absolute_byte_offset: searcher.config.start_byte_offset,
             binary_byte_offset: None,
             line_number,
             last_line_counted: 0,

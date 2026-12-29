@@ -177,6 +177,9 @@ pub struct Config {
     encoding: Option<Encoding>,
     /// Whether to do automatic transcoding based on a BOM or not.
     bom_sniffing: bool,
+    /// Where the haystack starts within a larger one.
+    start_byte_offset: u64,
+    start_lines: u64,
     /// Whether to stop searching when a non-matching line is found after a
     /// matching line.
     stop_on_nonmatch: bool,
@@ -201,6 +204,8 @@ impl Default for Config {
             multi_line: false,
             encoding: None,
             bom_sniffing: true,
+            start_byte_offset: 0,
+            start_lines: 0,
             stop_on_nonmatch: false,
             max_matches: None,
             max_bytes: None,
@@ -848,6 +853,16 @@ impl Searcher {
         }
     }
 
+    /// Declare that the next slices searched are pieces of a larger haystack
+    /// which start `byte_offset` bytes and `lines` lines into it. Byte offsets
+    /// and line numbers are reported relative to the larger haystack. Since a
+    /// piece cannot start with a byte order mark, BOM sniffing is disabled.
+    pub fn set_slice_position(&mut self, byte_offset: u64, lines: u64) {
+        self.config.start_byte_offset = byte_offset;
+        self.config.start_lines = lines;
+        self.config.bom_sniffing = false;
+    }
+
     /// Set the binary detection method used on this searcher.
     pub fn set_binary_detection(&mut self, detection: BinaryDetection) {
         self.config.binary = detection.clone();
@@ -1112,7 +1127,10 @@ fn slice_has_bom(slice: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::testutil::{KitchenSink, RegexMatcher};
+    use crate::{
+        sink::SinkMatch,
+        testutil::{KitchenSink, RegexMatcher},
+    };
 
     use super::*;
 
@@ -1151,5 +1169,66 @@ mod tests {
 
         let sink_output = String::from_utf8(sink.as_bytes().to_vec()).unwrap();
         assert_eq!(sink_output, "1:0:foo\nbyte count:3\n");
+    }
+
+    /// Search `hay` and return the line number and byte offset of each match.
+    fn positions(searcher: &mut Searcher, hay: &[u8]) -> Vec<(u64, u64)> {
+        struct Positions(Vec<(u64, u64)>);
+
+        impl Sink for Positions {
+            type Error = std::io::Error;
+
+            fn matched(
+                &mut self,
+                _: &Searcher,
+                mat: &SinkMatch<'_>,
+            ) -> Result<bool, std::io::Error> {
+                self.0.push((
+                    mat.line_number().unwrap_or(0),
+                    mat.absolute_byte_offset(),
+                ));
+                Ok(true)
+            }
+        }
+
+        let mut sink = Positions(vec![]);
+        searcher.search_slice(RegexMatcher::new("x"), hay, &mut sink).unwrap();
+        sink.0
+    }
+
+    #[test]
+    fn slice_position_offsets_lines_and_bytes() {
+        let mut searcher = SearcherBuilder::new().line_number(true).build();
+        assert_eq!(vec![(2, 2)], positions(&mut searcher, b"a\nx\n"));
+
+        searcher.set_slice_position(100, 7);
+        assert_eq!(vec![(9, 102)], positions(&mut searcher, b"a\nx\n"));
+        // It applies until changed.
+        assert_eq!(vec![(8, 100)], positions(&mut searcher, b"x\n"));
+
+        searcher.set_slice_position(0, 0);
+        assert_eq!(vec![(1, 0)], positions(&mut searcher, b"x\n"));
+    }
+
+    #[test]
+    fn slice_position_without_line_numbers() {
+        let mut searcher = SearcherBuilder::new().line_number(false).build();
+        searcher.set_slice_position(100, 7);
+        assert_eq!(vec![(0, 100)], positions(&mut searcher, b"x\n"));
+    }
+
+    #[test]
+    fn slice_position_disables_bom_sniffing() {
+        // A UTF-16LE byte order mark followed by "x\n" in UTF-16LE.
+        let hay = b"\xFF\xFEx\x00\n\x00";
+        let mut searcher = SearcherBuilder::new().line_number(true).build();
+        // Transcoded: the match is the first thing in the decoded text.
+        assert_eq!(vec![(1, 0)], positions(&mut searcher, hay));
+
+        searcher.set_slice_position(0, 0);
+        // Not transcoded: the mark is just two bytes before the match.
+        let mut sink = crate::testutil::KitchenSink::new();
+        searcher.search_slice(RegexMatcher::new("x"), hay, &mut sink).unwrap();
+        assert!(sink.as_bytes().starts_with(b"1:0:\xFF\xFEx"));
     }
 }
