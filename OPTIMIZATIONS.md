@@ -16,18 +16,23 @@ ripgrep is faster.
 
 | Build | `-j1` | Default threads |
 |---|---:|---:|
-| Unmodified master | 1.109x | 1.323x |
-| + 1 and 2 | 1.030x | 1.268x |
-| + 3 | 1.030x | 0.818x |
+| Unmodified master | 1.096x | 1.253x |
+| All three | 1.049x | 0.813x |
 
-The target was a geomean within 5% at both settings, which is met. It is not
-met per case: at `-j1`, 23 of 28 cases are still more than 5% slower, and the
-Linux kernel tree subset averages 1.137x.
+Change 3 does not apply at `-j1`. The gain there comes from change 2 on the two
+`\p{Greek}` cases; the other 26 cases are within 1% of master overall. Change 1
+can be chosen on two suite cases (`linux_03_az_resume` and `subs_07_w_holmes_w`)
+and makes no measurable difference to either, so its effect is shown only by the
+log searches in its own section.
 
-These numbers are exploratory: macOS on ARM, 10 CPUs, a loaded machine (the
-quiet gate failed), and no Linux run. The "unmodified master" row comes from an
-earlier session than the other two, so compare it with care. In that session the
-build with 1 and 2 measured 1.029x and 1.320x.
+The target was a geomean within 5% at both settings, which is met, at `-j1` only
+just. It is not met per case: at `-j1`, 22 of 28 cases are still more than 5%
+slower, and the 16 Linux kernel tree cases average 1.132x. At default threads
+one case is more than 5% slower and 26 are faster than bgrep.
+
+These numbers are exploratory: macOS on ARM, 10 CPUs, a loaded machine (load
+average above 10, so the quiet gate failed), and no Linux run. All three
+binaries were measured in one run of the suite, 10 runs per case.
 
 ## 1. Choose a line filter by sampling
 
@@ -43,11 +48,26 @@ work on each line. The selective text is later in the pattern: `ms=8` and `ms=9`
 Build a small literal set from each later position in the top-level
 concatenation. Every match contains a member of every set, so each one is a
 sound line filter. Then count which lines each would pass in the first 64 KiB of
-data, and use the sparsest, but only if it passes fewer than a quarter of them.
+data, and use the sparsest, but only if it passes fewer than a quarter of the
+lines and fewer than half as many as the prefix is on.
+
+The second condition keeps the filter away from patterns whose prefix is already
+the rare part. In `deprecated.*the`, `the` is on few enough lines to pass the
+first test, but the engine's search for `deprecated` is far better. The prefix
+literals are extracted the same way and counted in the same sample. If the
+prefix has no literals to count, it is taken to be on every line.
 
 Building the candidates:
 
 ```rust
+let literals = |lits: &[Literal]| {
+    let alts =
+        lits.iter().map(|l| Hir::literal(l.as_bytes())).collect();
+    Regex::builder()
+        .configure(Regex::config().utf8_empty(false))
+        .build_from_hir(&Hir::alternation(alts))
+        .map_err(Error::regex)
+};
 let mut extractor = hir::literal::Extractor::new();
 extractor.limit_total(8);
 let mut seen: Vec<Vec<Literal>> = vec![];
@@ -64,21 +84,30 @@ for start in 1..parts.len() {
         continue;
     }
     seen.push(lits.to_vec());
-    let alts =
-        lits.iter().map(|l| Hir::literal(l.as_bytes())).collect();
-    let re = Regex::builder()
-        .configure(Regex::config().utf8_empty(false))
-        .build_from_hir(&Hir::alternation(alts))
-        .map_err(Error::regex)?;
-    filters.push(re);
+    filters.push(literals(lits)?);
     // ... stop after 8 filters
 }
+// ...
+let prefix =
+    match hir::literal::Extractor::new().extract(hir).literals() {
+        Some(lits)
+            if !lits.is_empty()
+                && lits.iter().all(|l| !l.is_empty()) =>
+        {
+            Some(literals(lits)?)
+        }
+        _ => None,
+    };
 ```
 
 Picking one, once per matcher:
 
 ```rust
-/// The filter to use, if one rejects enough lines to be worth running.
+/// The filter to use, if one rejects enough lines to be worth running:
+/// it must pass fewer than a quarter of the lines, and fewer than half as
+/// many as the prefix is on. When the prefix has no literals to count, it
+/// is taken to be on every line.
+///
 /// The decision is made once, on the first large enough haystack.
 pub(crate) fn pick(&self, haystack: &[u8], term: u8) -> Option<&Regex> {
     if self.choice.get().is_none() && haystack.len() < Self::MIN_SAMPLE {
@@ -108,8 +137,12 @@ pub(crate) fn pick(&self, haystack: &[u8], term: u8) -> Option<&Regex> {
             .map(hit_lines)
             .enumerate()
             .min_by_key(|&(_, hits)| hits)?;
-        log::debug!("adaptive filter {best}: {hits} of {lines} lines");
-        (hits * 4 < lines).then_some(best)
+        let prefix = self.prefix.as_ref().map_or(lines, hit_lines);
+        log::debug!(
+            "adaptive filter {best}: {hits} of {lines} lines, \
+             prefix on {prefix}",
+        );
+        (hits * 4 < lines && hits * 2 < prefix).then_some(best)
     });
     choice.map(|i| &self.filters[i])
 }
@@ -123,13 +156,19 @@ pub(crate) fn pick(&self, haystack: &[u8], term: u8) -> Option<&Regex> {
   against 53.3 ms), because it settled on `ms=`, which is on every line. It also
   slowed one kernel tree case from 2.6 s to 4.0 s. Only the data can say how
   selective a literal is.
+- Judging a later literal only by the share of lines it is on made searches
+  with a rare prefix slower than master: `deprecated.*the` over 230 MB of Rust
+  source took 61.9 ms against 32.6 ms. Counting the prefix too brought it back
+  to 33.0 ms.
 
 ### Effect (`-j1`, 50 MB log, ms)
 
 | Pattern | bgrep | master | fork |
 |---|---:|---:|---:|
-| `svc-(0[0-9]\|1[0-5]).*ms=[89][0-9]{2}` | 22.5 | 54.2 | 24.7 |
-| `svc-(…).*trace=0` | 82.1 | 57.3 | 32.0 |
+| `svc-(0[0-9]\|1[0-5]).*ms=[89][0-9]{2}` | 21.4 | 54.6 | 25.4 |
+| `svc-(…).*trace=0` | 80.9 | 56.0 | 31.5 |
+
+These two are the best of 9 runs with a plain timer, not the suite's harness.
 
 ## 2. Skip ASCII for non-ASCII patterns
 
@@ -143,7 +182,7 @@ which is almost entirely ASCII. No ASCII byte can be part of a match.
 From the parsed pattern, derive a set of non-ASCII UTF-8 lead bytes of which at
 least one is in every match.
 
-Only the first byte of each literal is considered, so `café` gets no filter
+Only the first byte of each literal is considered, so `café` yields no set
 while `é` does. That loses speed, not matches.
 
 ```rust
@@ -274,8 +313,31 @@ pub(crate) fn worthwhile(&self, haystack: &[u8], term: u8) -> bool {
 
 ### Wiring 1 and 2 into the matcher
 
-Both apply only when `grep-regex` has no fast line regex of its own. They return
-`Candidate` lines, which the searcher then confirms with the real regex.
+Both apply only when `grep-regex` has no fast line regex of its own. Filter 1
+needs the regex to be accelerated, since it exists to replace a weak
+accelerator. Filter 2 needs the opposite: an accelerated regex already skips to
+what it is looking for, and more precisely than a lead byte can. Without that
+rule, searching for `—` in prose with curly quotes on a fifth of its lines took
+64.6 ms against master's 27.7 ms, because the two share a lead byte. With it,
+28.1 ms.
+
+```rust
+let adaptive_filter = match fast_line_regex {
+    Some(_) => None,
+    None => AdaptiveFilter::new(&chir, &regex)?,
+};
+
+// An accelerated regex already skips quickly to what it is looking
+// for, and more precisely than a filter on lead bytes can.
+let high_byte_filter = match fast_line_regex {
+    Some(_) => None,
+    None if regex.is_accelerated() => None,
+    None => HighByteFilter::new(&chir),
+};
+```
+
+They return `Candidate` lines, which the searcher then confirms with the real
+regex.
 
 ```rust
 if let Some(ref filter) = self.high_byte_filter
@@ -304,12 +366,13 @@ match filter {
 
 | Case | bgrep | master | fork |
 |---|---:|---:|---:|
-| `linux_05_greek` | 2.07 | 4.68 | 2.22 |
-| `linux_06_greek_i` | 2.10 | 4.72 | 2.26 |
+| `linux_05_greek` | 2.23 | 4.91 | 2.41 |
+| `linux_06_greek_i` | 2.25 | 4.98 | 2.43 |
 
-At high thread counts on macOS the gain disappears or reverses (`\p{Greek}` at
-8 and 10 threads was slower than master), with system time rising sharply. My
-guess is kernel file access contention; it has not been profiled.
+At default threads on macOS the gain disappears or reverses: these two cases
+took 1.63 s and 1.58 s against master's 1.55 s and 1.50 s. An earlier run saw
+system time rise sharply at 8 and 10 threads. My guess is kernel file access
+contention; it has not been profiled.
 
 ## 3. Search one large file in parallel
 
@@ -519,15 +582,15 @@ let line_number = if searcher.config.line_number {
 
 | Case | bgrep (ms) | before (ms) | after (ms) |
 |---|---:|---:|---:|
-| `subs_06_alt5_i` | 110.7 | 384.4 | 86.6 |
-| `subs_07_w_holmes_w` | 115.7 | 121.5 | 51.7 |
-| `subs_08_w5_x7` | 362.5 | 1872.6 | 293.6 |
+| `subs_06_alt5_i` | 113.1 | 394.1 | 96.4 |
+| `subs_07_w_holmes_w` | 116.7 | 127.9 | 58.9 |
+| `subs_08_w5_x7` | 368.2 | 1910.7 | 332.0 |
 
-Over the 12 single-file cases the geomean went from 1.742x to 0.617x.
+Over the 12 single-file cases the geomean went from 1.866x to 0.667x.
 
 ## Verification
 
-- `cargo test --release --workspace`: 1401 passed, 0 failed, with and without
+- `cargo test --workspace`: 1403 passed, 0 failed, with and without
   `--features pcre2`.
 - Suite output parity with bgrep: 28 of 28 at both thread settings.
 - 520 comparisons of serial and parallel output, including lines longer than a
@@ -538,8 +601,8 @@ The tests added here cover:
 
 | Change | Tests |
 |---|---|
-| 1 | Which literals are chosen, when the filter is declined, and agreement with line by line matching |
-| 2 | Which patterns get the filter, matches at every offset around the 64 byte chunks, the dense text guard, and agreement with line by line matching |
+| 1 | Which literals are chosen, when the filter is declined (dense literals, or a sparser prefix), and agreement with line by line matching |
+| 2 | Which patterns get the filter, that an accelerated regex does not, matches at every offset around the 64 byte chunks, the dense text guard, and agreement with line by line matching |
 | Searcher offsets | Line numbers, byte offsets and BOM sniffing |
 | 3 | Chunks covering each line exactly once, line counts, each fallback to serial, output equal to `-j1`, broken pipes, and reads past the end of a truncated file |
 
@@ -547,9 +610,20 @@ The tests added here cover:
 
 - `-c`, context lines, `-m`, multiline and `--stats` still search a single file
   on one thread.
-- Parallel search reads the file twice.
+- Parallel search reads the file twice, and the first read finishes before
+  anything is printed. `rg PATTERN file | head -1` on a cached 2 GB file went
+  from 12 ms to 48 ms. On a cold cache it waits for a read of the whole file,
+  which has not been measured.
+- Both sampling decisions are made once per matcher, on the first haystack of
+  16 KiB or more, and kept for every later file that thread searches. An
+  unrepresentative first file decides for the rest.
+- The prefix count in filter 1 stands in for the engine's accelerator. When the
+  engine accelerates on something other than a prefix, the comparison is not
+  made against what it really searches for.
 - A file that shrinks during a parallel search is reported as an error, where
   the serial search would stop at the new end. Only the low level reads are
   tested for this.
-- Memory use of the parallel path has not been reviewed.
+- Parallel search uses more memory: peak RSS on the 1 GB file was 27 to 35 MiB
+  against 4 to 11 MiB for master. The worst cases (every line matching, very
+  long lines) have not been measured.
 - The cause of the remaining `-j1` kernel tree gap is unknown.
