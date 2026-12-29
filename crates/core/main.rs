@@ -10,6 +10,7 @@ use crate::flags::{HiArgs, SearchMode};
 
 #[macro_use]
 mod messages;
+mod parallel_file;
 
 mod flags;
 mod haystack;
@@ -84,7 +85,12 @@ fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<ExitCode> {
     };
     let matched = match args.mode() {
         Mode::Search(_) if !args.matches_possible() => false,
-        Mode::Search(mode) if args.threads() == 1 => search(&args, mode)?,
+        Mode::Search(mode) if args.threads() == 1 => {
+            match parallel_file::try_search(&args, mode)? {
+                Some(matched) => matched,
+                None => search(&args, mode)?,
+            }
+        }
         Mode::Search(mode) => search_parallel(&args, mode)?,
         Mode::Files if args.threads() == 1 => files(&args)?,
         Mode::Files => files_parallel(&args)?,

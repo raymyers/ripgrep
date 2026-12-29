@@ -54,6 +54,7 @@ rust-version = "1.96"
 [dependencies]
 anyhow = "1.0.75"
 bstr = "1.7.0"
+memchr = "2.6.3"
 grep = { version = "0.4.2", path = "crates/grep" }
 ignore = { version = "0.4.35", path = "crates/ignore" }
 lexopt = "0.3.0"

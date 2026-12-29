@@ -445,6 +445,38 @@ fn search_path<M: Matcher, W: WriteColor>(
     }
 }
 
+/// Search an in memory chunk of a file, returning whether anything matched.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn search_slice<W: WriteColor>(
+    matcher: &PatternMatcher,
+    searcher: &mut grep::searcher::Searcher,
+    printer: &mut Printer<W>,
+    path: &Path,
+    slice: &[u8],
+) -> io::Result<bool> {
+    fn go<M: Matcher, W: WriteColor>(
+        matcher: M,
+        searcher: &mut grep::searcher::Searcher,
+        printer: &mut Printer<W>,
+        path: &Path,
+        slice: &[u8],
+    ) -> io::Result<bool> {
+        let Printer::Standard(ref mut p) = *printer else {
+            return Err(io::Error::other("expected the standard printer"));
+        };
+        let mut sink = p.sink_with_path(&matcher, path);
+        searcher.search_slice(&matcher, slice, &mut sink)?;
+        Ok(sink.has_match())
+    }
+    match *matcher {
+        PatternMatcher::RustRegex(ref m) => {
+            go(m, searcher, printer, path, slice)
+        }
+        #[cfg(feature = "pcre2")]
+        PatternMatcher::PCRE2(ref m) => go(m, searcher, printer, path, slice),
+    }
+}
+
 /// Search the contents of the given reader using the given matcher, searcher
 /// and printer.
 fn search_reader<M: Matcher, R: io::Read, W: WriteColor>(

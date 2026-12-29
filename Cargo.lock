@@ -412,6 +412,7 @@ dependencies = [
  "ignore",
  "lexopt",
  "log",
+ "memchr",
  "serde",
  "serde_derive",
  "serde_json",

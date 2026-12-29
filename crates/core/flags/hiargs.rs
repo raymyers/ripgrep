@@ -53,6 +53,8 @@ pub(crate) struct HiArgs {
     encoding: EncodingMode,
     engine: EngineChoice,
     field_context_separator: FieldContextSeparator,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    file_threads: usize,
     field_match_separator: FieldMatchSeparator,
     file_separator: Option<Vec<u8>>,
     fixed_strings: bool,
@@ -190,6 +192,11 @@ impl HiArgs {
             threads
         };
         log::debug!("using {threads} thread(s)");
+        let file_threads = if low.sort.is_some() {
+            1
+        } else {
+            low.threads.or(env_threads).unwrap_or_else(default_thread_count)
+        };
         let with_filename = low
             .with_filename
             .unwrap_or_else(|| low.vimgrep || !paths.is_one_file);
@@ -285,6 +292,7 @@ impl HiArgs {
             encoding: low.encoding,
             engine: low.engine,
             field_context_separator: low.field_context_separator,
+            file_threads,
             field_match_separator: low.field_match_separator,
             file_separator,
             fixed_strings: low.fixed_strings,
@@ -863,6 +871,44 @@ impl HiArgs {
             BufferMode::Line => grep::cli::stdout_buffered_line(color),
             BufferMode::Block => grep::cli::stdout_buffered_block(color),
         }
+    }
+
+    /// If this is a search of a single file whose configuration permits
+    /// searching pieces of it independently, then return the file's path and
+    /// the number of threads to use.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn parallel_file(
+        &self,
+        mode: SearchMode,
+    ) -> Option<(&Path, usize)> {
+        let eligible = self.file_threads > 1
+            && matches!(mode, SearchMode::Standard)
+            && !self.quiet
+            && self.stats.is_none()
+            && self.paths.is_one_file
+            && !(self.heading && self.with_filename)
+            && !self.multiline
+            && !self.null_data
+            && !self.stop_on_nonmatch
+            && !self.search_zip
+            && self.pre.is_none()
+            && self.max_count.is_none()
+            && self.max_bytes.is_none()
+            && matches!(self.encoding, EncodingMode::Auto)
+            && matches!(
+                self.context,
+                ContextMode::Limited(ref c) if c.get() == (0, 0)
+            );
+        let path = self.paths.paths.first()?;
+        let stdin = path.as_os_str() == "-";
+        (eligible && !stdin).then(|| (path.as_path(), self.file_threads))
+    }
+
+    /// Like `buffer_writer`, but for writing consecutive pieces of the same
+    /// file, which must not be separated.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn chunk_buffer_writer(&self) -> termcolor::BufferWriter {
+        termcolor::BufferWriter::stdout(self.color.to_termcolor())
     }
 
     /// Returns the total number of threads ripgrep should use to execute a
