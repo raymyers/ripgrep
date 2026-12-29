@@ -12,7 +12,7 @@ use {
 use crate::{
     config::Config,
     error::Error,
-    literal::{AdaptiveFilter, InnerLiterals},
+    literal::{AdaptiveFilter, HighByteFilter, InnerLiterals},
 };
 
 /// A builder for constructing a `Matcher` using regular expressions.
@@ -86,6 +86,11 @@ impl RegexMatcherBuilder {
             None => AdaptiveFilter::new(&chir, &regex)?,
         };
 
+        let high_byte_filter = match fast_line_regex {
+            Some(_) => None,
+            None => HighByteFilter::new(&chir),
+        };
+
         // We override the line terminator in case the configured HIR doesn't
         // support it.
         let mut config = self.config.clone();
@@ -95,6 +100,7 @@ impl RegexMatcherBuilder {
             regex,
             fast_line_regex,
             adaptive_filter,
+            high_byte_filter,
             non_matching_bytes,
         })
     }
@@ -393,6 +399,8 @@ pub struct RegexMatcher {
     /// Line filters chosen by sampling, for when there is no fast line regex
     /// but the regex's own accelerator may be a weak one.
     adaptive_filter: Option<AdaptiveFilter>,
+    /// Skips ASCII text for patterns that cannot match within it.
+    high_byte_filter: Option<HighByteFilter>,
     /// A set of bytes that will never appear in a match.
     non_matching_bytes: ByteSet,
 }
@@ -518,6 +526,14 @@ impl Matcher for RegexMatcher {
                     .map(|hm| LineMatchKind::Candidate(hm.offset()))
             }
             None => {
+                if let Some(ref filter) = self.high_byte_filter
+                    && let Some(term) = self.config.line_terminator
+                    && filter.worthwhile(haystack, term.as_byte())
+                {
+                    return Ok(filter
+                        .find(haystack)
+                        .map(LineMatchKind::Candidate));
+                }
                 let filter = self.adaptive_filter.as_ref().and_then(|f| {
                     let term = self.config.line_terminator?;
                     f.pick(haystack, term.as_byte())
@@ -763,8 +779,10 @@ mod tests {
         assert_eq!(expected, matching_lines(matcher, hay));
     }
 
+    /// Configured like ripgrep does it, so that `^` and `$` match at lines.
     fn line_matcher(pattern: &str) -> RegexMatcher {
         RegexMatcherBuilder::new()
+            .multi_line(true)
             .line_terminator(Some(b'\n'))
             .build(pattern)
             .unwrap()
@@ -783,5 +801,42 @@ mod tests {
         hay.extend_from_slice(b"ms=999 and no service\n");
         hay.extend_from_slice(b"svc-03 ms=901 no final newline");
         assert_lines(&matcher, &hay);
+    }
+
+    #[test]
+    fn high_byte_filter_does_not_change_matches() {
+        let lines = [
+            "plain ascii",
+            "",
+            "café au lait",
+            "Ω resistance",
+            "αλφα βήτα",
+            "naïve résumé",
+            "ascii then π at the end π",
+        ];
+        for pattern in [
+            r"\p{Greek}",
+            r"(?i)\p{Greek}+",
+            r"é|\p{Greek}",
+            r"^\p{Greek}",
+            r"ï.*é$",
+        ] {
+            let matcher = line_matcher(pattern);
+            assert!(matcher.high_byte_filter.is_some(), "{pattern}");
+            // Mostly ASCII, where the filter is used, and mostly not.
+            for filler in ["nothing to see here", "κόσμε"] {
+                let mut hay = vec![];
+                for i in 0..3000 {
+                    let line = if i % 10 == 0 {
+                        lines[i / 10 % lines.len()]
+                    } else {
+                        filler
+                    };
+                    hay.extend_from_slice(line.as_bytes());
+                    hay.push(b'\n');
+                }
+                assert_lines(&line_matcher(pattern), &hay);
+            }
+        }
     }
 }

@@ -742,6 +742,140 @@ impl AdaptiveFilter {
     }
 }
 
+/// A line filter for patterns whose every match contains a non-ASCII byte,
+/// such as `\p{Greek}`. ASCII text, the common case in source code, can then
+/// be skipped without running the regex over it.
+#[derive(Clone, Debug)]
+pub(crate) struct HighByteFilter {
+    set: [bool; 256],
+    worthwhile: OnceLock<bool>,
+}
+
+impl HighByteFilter {
+    pub(crate) fn new(chir: &ConfiguredHIR) -> Option<HighByteFilter> {
+        chir.config().line_terminator?;
+        let set = required_high_bytes(chir.hir())?;
+        Some(HighByteFilter { set, worthwhile: OnceLock::new() })
+    }
+
+    /// Whether to keep using this filter. In text that is mostly non-ASCII,
+    /// nearly every line is a candidate and the regex alone is faster. Decided
+    /// once, on the first large enough haystack; until then, yes.
+    pub(crate) fn worthwhile(&self, haystack: &[u8], term: u8) -> bool {
+        if let Some(&yes) = self.worthwhile.get() {
+            return yes;
+        }
+        if haystack.len() < AdaptiveFilter::MIN_SAMPLE {
+            return true;
+        }
+        *self.worthwhile.get_or_init(|| {
+            let len = haystack.len().min(AdaptiveFilter::SAMPLE);
+            let mut lines = 0;
+            let mut hits = 0;
+            for line in haystack[..len].split_inclusive(|&b| b == term) {
+                lines += 1;
+                hits += usize::from(self.find(line).is_some());
+            }
+            log::debug!("high byte filter: {hits} of {lines} lines");
+            hits * 4 < lines
+        })
+    }
+
+    /// The offset of the first byte that could belong to a match.
+    pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
+        const CHUNK: usize = 64;
+        for (i, chunk) in haystack.chunks(CHUNK).enumerate() {
+            // Branch-free, so that the compiler vectorizes it.
+            if chunk.iter().fold(0, |acc, &b| acc | b).is_ascii() {
+                continue;
+            }
+            if let Some(j) = chunk.iter().position(|&b| self.set[b as usize]) {
+                return Some(i * CHUNK + j);
+            }
+        }
+        None
+    }
+}
+
+/// A set of non-ASCII bytes, at least one of which is in every match.
+fn required_high_bytes(hir: &Hir) -> Option<[bool; 256]> {
+    use regex_syntax::hir::HirKind::*;
+
+    if hir.properties().minimum_len().unwrap_or(0) == 0 {
+        return None;
+    }
+    let first = first_bytes(hir);
+    if first[..128].iter().all(|&b| !b) {
+        return Some(first);
+    }
+    match *hir.kind() {
+        Capture(ref cap) => required_high_bytes(&cap.sub),
+        Repetition(ref rep) if rep.min > 0 => required_high_bytes(&rep.sub),
+        Concat(ref hirs) => hirs.iter().find_map(required_high_bytes),
+        Alternation(ref hirs) => {
+            let mut all = [false; 256];
+            for hir in hirs {
+                merge(&mut all, &required_high_bytes(hir)?);
+            }
+            Some(all)
+        }
+        _ => None,
+    }
+}
+
+/// Every byte that a non-empty match of `hir` can start with.
+fn first_bytes(hir: &Hir) -> [bool; 256] {
+    use regex_syntax::hir::HirKind::*;
+
+    let mut set = [false; 256];
+    let lead = |c: char| c.encode_utf8(&mut [0; 4]).as_bytes()[0];
+    match *hir.kind() {
+        Empty | Look(_) => {}
+        Literal(hir::Literal(ref bytes)) => {
+            if let Some(&b) = bytes.first() {
+                set[b as usize] = true;
+            }
+        }
+        Class(hir::Class::Unicode(ref cls)) => {
+            for r in cls.iter() {
+                // UTF-8 lead bytes increase with the codepoint.
+                for b in lead(r.start())..=lead(r.end()) {
+                    set[b as usize] = true;
+                }
+            }
+        }
+        Class(hir::Class::Bytes(ref cls)) => {
+            for r in cls.iter() {
+                for b in r.start()..=r.end() {
+                    set[b as usize] = true;
+                }
+            }
+        }
+        Capture(ref cap) => set = first_bytes(&cap.sub),
+        Repetition(ref rep) => set = first_bytes(&rep.sub),
+        Concat(ref hirs) => {
+            for hir in hirs {
+                merge(&mut set, &first_bytes(hir));
+                if hir.properties().minimum_len().unwrap_or(0) > 0 {
+                    break;
+                }
+            }
+        }
+        Alternation(ref hirs) => {
+            for hir in hirs {
+                merge(&mut set, &first_bytes(hir));
+            }
+        }
+    }
+    set
+}
+
+fn merge(into: &mut [bool; 256], from: &[bool; 256]) {
+    for (a, &b) in into.iter_mut().zip(from) {
+        *a |= b;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,5 +1318,80 @@ mod tests {
     fn adaptive_requires_a_later_literal() {
         assert!(adaptive(r"svc-[0-9]+").is_none());
         assert!(adaptive(r"svc-[0-9]+.*x[0-9]").is_none());
+    }
+
+    fn hir(pattern: &str) -> Hir {
+        regex_syntax::ParserBuilder::new()
+            .utf8(false)
+            .build()
+            .parse(pattern)
+            .unwrap()
+    }
+
+    fn high(pattern: &str) -> Option<HighByteFilter> {
+        let set = required_high_bytes(&hir(pattern))?;
+        Some(HighByteFilter { set, worthwhile: OnceLock::new() })
+    }
+
+    #[test]
+    fn high_bytes_required() {
+        for pattern in [
+            r"\p{Greek}",
+            r"(?i)\p{Greek}+",
+            r"é",
+            r"é|ß",
+            r"foo\s+(π)",
+            r"(?:[0-9]é){2,}",
+            r"(?-u:\xFF)+",
+            r"\bλ\b",
+        ] {
+            assert!(high(pattern).is_some(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn high_bytes_not_required() {
+        for pattern in [
+            r"abc", r"\w+", r".", r"é*", r"é?x", r"é|e", r"(?i)k", r"(?i)s",
+            r"[a-zé]", r"^$",
+            // Sound but missed: only the first byte of a literal is
+            // considered, and this one starts with ASCII.
+            r"café",
+        ] {
+            assert!(high(pattern).is_none(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn high_byte_find_in_every_position() {
+        let filter = high(r"é").unwrap();
+        for len in [0, 1, 63, 64, 65, 200] {
+            let mut hay = vec![b'a'; len];
+            assert_eq!(None, filter.find(&hay));
+            for i in 0..len.saturating_sub(1) {
+                hay[i..i + 2].copy_from_slice("é".as_bytes());
+                assert_eq!(Some(i), filter.find(&hay), "len {len} at {i}");
+                hay[i..i + 2].copy_from_slice(b"aa");
+            }
+        }
+        // Non-ASCII bytes outside of the set are skipped over.
+        assert_eq!(Some(3), filter.find("€é".as_bytes()));
+    }
+
+    #[test]
+    fn high_byte_filter_only_used_when_selective() {
+        let ascii = sample(&["plain ascii"]);
+        let greek = sample(&["αβγ δεζ"]);
+
+        let filter = high(r"\p{Greek}").unwrap();
+        // Too little data to decide, so use it for now.
+        assert!(filter.worthwhile(b"x\n", b'\n'));
+        assert!(filter.worthwhile(&ascii, b'\n'));
+        // The decision is made only once.
+        assert!(filter.worthwhile(&greek, b'\n'));
+
+        let filter = high(r"\p{Greek}").unwrap();
+        assert!(!filter.worthwhile(&greek, b'\n'));
+        assert!(!filter.worthwhile(&ascii, b'\n'));
     }
 }
